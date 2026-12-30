@@ -1,0 +1,9 @@
+cff-version: 1.2.0
+message: "Please cite this software and the original papers listed in the README."
+type: software
+title: "MGLeafCutter2"
+authors:
+  - name: "MikeGong1"
+repository-code: "https://github.com/MikeGong1/MGLeafCutter2"
+commit: "aadf6324542e418504ce88f76bcc65042066a216"
+url: "https://github.com/MikeGong1/MGLeafCutter2/tree/aadf6324542e418504ce88f76bcc65042066a216"
