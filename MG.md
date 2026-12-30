@@ -1,4 +1,4 @@
-# MGLeafCutter2
+# MG-LeafCutter2
 
 Accelerate junction handling, transcript classification and matrix operations
 
