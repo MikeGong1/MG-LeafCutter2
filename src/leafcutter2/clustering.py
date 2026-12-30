@@ -47,6 +47,7 @@ import os
 import gzip
 import shutil
 import logging
+from leafcutter2 import _junctions
 
 # TODO: refactor chromLst out of module-level scope — pass as argument to
 # pool_junc_reads() and addlowusage() instead of relying on module global.
@@ -93,26 +94,7 @@ def cluster_intervals(E):
     cluster: list
         A list of tuples of introns
     '''
-    E = natural_sort(E)
-    current = E[0]
-    Eclusters, cluster = [], []
-
-    i = 0
-    while i < len(E):
-
-        if overlaps(E[i], current):
-            cluster.append(E[i])
-        else:
-            Eclusters.append(cluster)
-            cluster = [E[i]]
-        current = (E[i][0], max([current[1], E[i][1]]))
-        i += 1
-
-    if len(cluster) > 0:
-        
-        Eclusters.append(cluster)
-
-    return Eclusters, E
+    return _junctions.intervals(E, natural_sort)
 
 
 def overlaps(A,B):
@@ -171,7 +153,7 @@ def pool_junc_reads(flist, options):
         os.makedirs(f"{rundir}/clustering/")
 
     # store introns in `by_chrom`, a nested dictionary 
-    by_chrom = {} # { k=(chrom, strand) : v={ k=(start, end) : v=reads } }
+    by_chrom, totals = {}, []
 
     for libl in flist:
         lib = libl.strip()
@@ -181,47 +163,9 @@ def pool_junc_reads(flist, options):
         if options.verbose:
             sys.stderr.write(f"scanning {lib}...\n")
 
-        if ".gz" in lib:
-            F = gzip.open(lib)
-        else:
-            F = open(lib)
-
-        for ln in F:
-
-            if type(ln) == bytes:
-                ln = ln.decode('utf-8') # convert bytes to string
-            
-            lnsplit=ln.split()
-            if len(lnsplit) < 6: 
-                sys.stderr.write(f"Error in {lib} \n")
-                continue
-
-            if len(lnsplit) == 12: # 12 fields regtools junc file
-                chrom, A, B, dot, counts, strand, rA,rb, rgb, blockCount, blockSize, blockStarts = lnsplit
-                if int(blockCount) > 2:  
-                    logging.debug(f"{ln.strip()} ignored...")
-                    continue
-                Aoff, Boff = blockSize.split(",")[:2]
-                A, B = int(A)+int(Aoff), int(B)-int(Boff) # get intron
-
-            elif len(lnsplit) == 6:
-                # old leafcutter junctions
-                chrom, A, B, dot, counts, strand = lnsplit
-                A, B = int(A), int(B)
-            
-            if checkchrom and (chrom not in chromLst): 
-                continue
-
-            A, B = int(A), int(B)+int(options.offset)
-
-            if B-A > int(maxIntronLen): continue
-            
-            # sum up all the reads at the same junctions if junctions already exist
-            try: by_chrom[(chrom,strand)][(A,B)] = int(counts) + \
-                    by_chrom[(chrom,strand)][(A,B)]                                                                  
-            except:
-                try: by_chrom[(chrom,strand)][(A,B)] = int(counts) # when only 1 junction
-                except: by_chrom[(chrom,strand)] = {(A,B):int(counts)} # when only 1 junction
+        _junctions.add_sample(by_chrom, totals, lib, int(options.offset),
+                              chromLst if checkchrom else (), maxIntronLen,
+                              (), (), logging)
 
 
     with open(outFile, 'w') as fout:
@@ -229,7 +173,7 @@ def pool_junc_reads(flist, options):
         sys.stderr.write("Parsing...\n")
     
         for chrom in by_chrom:
-            read_ks = [k for k,v in by_chrom[chrom].items() if v >= 3] # read-keys, require junction reads > 3
+            read_ks = [k for k,v in by_chrom[chrom].items() if totals[v] >= 3] # read-keys, require junction reads > 3
             # read_ks = [k for k,v in by_chrom[chrom].items()] # read-keys, do not enforce min junction reads
             read_ks.sort() # sort read-keys: (start, end)
         
@@ -241,7 +185,7 @@ def pool_junc_reads(flist, options):
                 for cl in clu:
                     if len(cl) > 0: # 1 if cluster has more than one intron  
                         buf = f'{chrom[0]}:{chrom[1]} ' # chr:strand
-                        for interval, count in [(x, by_chrom[chrom][x]) for x in cl]:
+                        for interval, count in ((x, totals[by_chrom[chrom][x]]) for x in cl):
                             buf += f"{interval[0]}:{interval[1]}" + f":{count}" + " " # start:end:reads
                         fout.write(buf+'\n')
                         Ncluster += 1
@@ -267,39 +211,7 @@ def refine_linked(clusters):
         [[((413430, 423479), 3)], [((410646, 413144), 3), ((410646, 413147), 62), ((410646, 420671), 4)]]
     '''
 
-    unassigned = [x for x in clusters[1:]]
-    current = [clusters[0]]
-    splicesites = set([current[0][0][0],current[0][0][1]]) # start & end of intron
-    newClusters = []
-    lastIntron = False
-    while len(unassigned) > 0:
-        finished = False
-    
-        while not finished:
-            torm = [] # list fo introns to remove from unassigned
-            finished = True
-            for intron in unassigned:
-                (start, end), count = intron
-                if start in splicesites or end in splicesites: # if overlapping 5' or 3'
-                    current.append(intron) # store intron 
-                    splicesites.add(start) # store 5' and 3' to splicesites
-                    splicesites.add(end)
-                    finished = False
-                    torm.append(intron) # mark to remove after check linkage
-            
-            for intron in torm:
-                unassigned.remove(intron)
-
-        newClusters.append(current)
-        current = []
-        if len(unassigned) > 0:
-            current = [unassigned[0]]
-            splicesites = set([current[0][0][0],current[0][0][1]])
-            if len(unassigned) == 1: # assign the last intron
-                newClusters.append(current)
-            unassigned = unassigned[1:]
-
-    return newClusters
+    return _junctions.linked(clusters)
 
 
 def refine_cluster(clu, cutoff, readcutoff):

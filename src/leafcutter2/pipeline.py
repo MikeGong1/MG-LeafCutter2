@@ -18,13 +18,16 @@ import shutil
 import sys
 import tempfile
 from statistics import stdev
+if sys.version_info >= (3, 11):
+    from statistics import _float_sqrt_of_frac
 from datetime import datetime
 
 from leafcutter2 import classifier as sjcf
-import pandas as pd
+from leafcutter2._kernels import gtf_present
 import pyfastx
 import logging
-from leafcutter2 import transcript_tools as Transcript_tools
+from leafcutter2 import _junctions
+from leafcutter2._junctions import read_gzip
 import shlex
 
 logger = logging.getLogger(__name__)
@@ -72,26 +75,7 @@ def cluster_intervals(E: list):
     cluster: list
         A list of tuples of introns
     """
-    E = natural_sort(E)
-    current = E[0]
-    Eclusters, cluster = [], []
-
-    i = 0
-    while i < len(E):
-
-        if overlaps(E[i], current):
-            cluster.append(E[i])
-        else:
-            Eclusters.append(cluster)
-            cluster = [E[i]]
-        current = (E[i][0], max([current[1], E[i][1]]))
-        i += 1
-
-    if len(cluster) > 0:
-
-        Eclusters.append(cluster)
-
-    return Eclusters, E
+    return _junctions.intervals(E, natural_sort)
 
 
 def overlaps(A: tuple, B: tuple):
@@ -137,7 +121,7 @@ def load_remove_junctions_bed(bed_path):
     exclude_stranded = set()
     exclude_unstranded = set()
 
-    opener = gzip.open if bed_path.endswith(".gz") else open
+    opener = read_gzip if bed_path.endswith(".gz") else open
     with opener(bed_path, "rt") as fh:
         for line in fh:
             line = line.strip()
@@ -159,7 +143,7 @@ def load_remove_junctions_bed(bed_path):
     return exclude_stranded, exclude_unstranded
 
 
-def pool_junc_reads(flist, options):
+def pool_junc_reads(flist, options, cache=None):
     """Pool junction reads
 
     Parameters
@@ -199,7 +183,7 @@ def pool_junc_reads(flist, options):
         os.mkdir(rundir)
 
     # store introns in `by_chrom`, a nested dictionary
-    by_chrom = {}  # { k=(chrom, strand) : v={ k=(start, end) : v=reads } }
+    by_chrom, totals = {}, []
 
     for libl in flist:
         # FIX: Extract only the filepath part, ignoring sample name
@@ -211,81 +195,21 @@ def pool_junc_reads(flist, options):
         if options.verbose:
             logger.info(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} scanning {lib}...\n")
 
-        if ".gz" in lib:
-            F = gzip.open(lib)
-        else:
-            F = open(lib)
+        _junctions.add_sample(by_chrom, totals, lib, int(options.offset),
+                              chromLst if checkchrom else (), maxIntronLen,
+                              exclude_stranded, exclude_unstranded, logger, cache)
 
-        for ln in F:
 
-            if type(ln) == bytes:
-                ln = ln.decode("utf-8")  # convert bytes to string
-
-            lnsplit = ln.split()
-            if len(lnsplit) < 6:
-                logger.error(f"Error in {lib} \n")
-                continue
-
-            if len(lnsplit) == 12:  # 12 fields regtools junc file
-                (
-                    chrom,
-                    A,
-                    B,
-                    dot,
-                    counts,
-                    strand,
-                    rA,
-                    rb,
-                    rgb,
-                    blockCount,
-                    blockSize,
-                    blockStarts,
-                ) = lnsplit
-                if int(blockCount) > 2:
-                    logger.debug("ignored junction with blockCount>2")
-                    continue
-                Aoff, Boff = blockSize.split(",")[:2]
-                A, B = int(A) + int(Aoff), int(B) - int(Boff)  # get intron
-
-            elif len(lnsplit) == 6:
-                # old leafcutter junctions
-                chrom, A, B, dot, counts, strand = lnsplit
-                A, B = int(A), int(B)
-
-            if checkchrom and (chrom not in chromLst):
-                continue
-
-            A, B = int(A), int(B) + int(options.offset)
-
-            if B - A > int(maxIntronLen):
-                continue
-
-            # skip junctions listed in --remove-junctions BED file
-            if (chrom, A, B) in exclude_unstranded or (chrom, A, B, strand) in exclude_stranded:
-                continue
-
-            # sum up all the reads at the same junctions if junctions already exist
-            try:
-                by_chrom[(chrom, strand)][(A, B)] = (
-                    int(counts) + by_chrom[(chrom, strand)][(A, B)]
-                )
-            except:
-                try:
-                    by_chrom[(chrom, strand)][(A, B)] = int(
-                        counts
-                    )  # when only 1 junction
-                except:
-                    by_chrom[(chrom, strand)] = {
-                        (A, B): int(counts)
-                    }  # when only 1 junction
-
+    if cache is not None:
+        cache.pooled = by_chrom
+        cache.nsites = len(totals)
     with open(outFile, "w") as fout:
         Ncluster = 0
         logger.info("Parsing pooled junctions...")
 
         for chrom in by_chrom:
             read_ks = [
-                k for k, v in by_chrom[chrom].items() if v >= 3
+                k for k, v in by_chrom[chrom].items() if totals[v] >= 3
             ]  # read-keys, require junction reads > 3
             read_ks.sort()  # sort read-keys: (start, end)
 
@@ -299,7 +223,7 @@ def pool_junc_reads(flist, options):
                 for cl in clu:
                     if len(cl) > 0:  # 1 if cluster has more than one intron
                         buf = f"{chrom[0]}:{chrom[1]} "  # chr:strand
-                        for interval, count in [(x, by_chrom[chrom][x]) for x in cl]:
+                        for interval, count in ((x, totals[by_chrom[chrom][x]]) for x in cl):
                             buf += (
                                 f"{interval[0]}:{interval[1]}" + f":{count}" + " "
                             )  # start:end:reads
@@ -327,35 +251,7 @@ def refine_linked(clusters):
         [[((413430, 423479), 3)], [((410646, 413144), 3), ((410646, 413147), 62), ((410646, 420671), 4)]]
     """
 
-    unassigned = [x for x in clusters[1:]]
-    current = [clusters[0]]
-    splicesites = set([current[0][0][0], current[0][0][1]])  # start & end of intron
-    newClusters = []
-    while len(unassigned) > 0:
-        finished = False
-
-        while not finished:
-            finished = True
-            torm = []
-            for intron in unassigned:
-                (start, end), count = intron
-                if start in splicesites or end in splicesites:
-                    current.append(intron)
-                    splicesites.add(start)
-                    splicesites.add(end)
-                    finished = False
-                    torm.append(intron)
-            for intron in torm:
-                unassigned.remove(intron)
-        newClusters.append(current)
-        current = []
-        if len(unassigned) > 0:
-            current = [unassigned[0]]
-            splicesites = set([current[0][0][0], current[0][0][1]])
-            if len(unassigned) == 1:  # assign the last intron
-                newClusters.append(current)
-            unassigned = unassigned[1:]
-    return newClusters
+    return _junctions.linked(clusters)
 
 
 def refine_cluster(clu: list, cutoff: float, readcutoff: int):
@@ -693,226 +589,8 @@ def get_sample_name_from_line(line):
         return basename, filepath
 
 def sort_junctions(libl, options):
-    """Sort junctions by cluster
-
-    For each intron cluster, sort introns. Write both numerator (intron reads) and
-    denominator (cluster reads) into output file.
-
-    Parameters:
-    -----------
-        libl : str
-            A list of junction file paths
-        options: argparse object
-            Attributes store command line options
-
-    Returns:
-    --------
-        return : no returns. Use site effect.
-
-    Side-effects:
-    -------------
-        text file : '{rundir}/{outPrefix}_sortedLibs'
-            store junfile names that are processed/sorted
-        text file:  '{rundir}/{outPrefix}...sorted.gz'
-            a series of sorted input junction files, sorted.
-    """
-
-
-    outPrefix = options.outprefix
-    rundir = options.rundir
-    checkchrom = options.checkchrom
-
-    if options.cluster == None:  # if not providing refined clusters externally
-        refined_cluster = (
-            f"{rundir}/clustering/{outPrefix}_clusters"  # note refined noisy intron clusters
-        )
-        logger.info(f"Using {refined_cluster} as refined cluster...")
-    else:
-        refined_cluster = options.cluster
-
-    runName = f"{rundir}/{outPrefix}"
-
-    # exons:  { k=chrom : v={ k=(start, end) : v=clusterID } }
-    # cluExons:  { k=clusterID : v=[(chrom, start, end)] }
-    exons, cluExons = {}, {}
-    cluN = 0  # clusterID
-
-    # fill in exons, cluExons dict from `*clusters` intron cluster file
-    for ln in open(
-        refined_cluster
-    ):  # e.g. ln = "chr10:+ 135203:179993:5 135302:179993:29"
-
-        if type(ln) == bytes:
-            ln = ln.decode("utf-8")  # convert bytes to string
-
-        chrom = ln.split()[0]  # e.g. "chr10:+"
-        cluN += 1
-        for exon in ln.split()[1:]:  # e.g. "135203:179993:5 135302:179993:29"
-            A, B, count = exon.split(":")
-
-            if chrom not in exons:
-                exons[chrom] = {}
-            if (int(A), int(B)) not in exons[chrom]:
-                exons[chrom][(int(A), int(B))] = [cluN]
-            else:
-                exons[chrom][(int(A), int(B))].append(cluN)
-            if cluN not in cluExons:
-                cluExons[cluN] = []
-            cluExons[cluN].append((chrom, A, B))
-
-    merges = {}  # stores junc file names as dict { k=sample_name : v=[filepath] }
-
-    for line in libl:
-        sample_name, filepath = get_sample_name_from_line(line)
-        
-        if not os.path.isfile(filepath):
-            continue
-            
-        if sample_name not in merges:
-            merges[sample_name] = []
-        merges[sample_name].append(filepath)
-
-    fout_runlibs = open(
-        os.path.join(rundir, outPrefix) + "_sortedlibs", "w"
-    )  # intermediate file to store sorted junc file names to be written
-
-    # operate on each sample_name (library), each sample_name can have more than 1+ junc files
-    for sample_name in merges:
-        by_chrom = {}  # to store junctions from original unsorted junc file
-
-        # write sorted junc file names into intermediate file
-        foutName = os.path.join(
-            rundir, outPrefix + "_" + sample_name + ".junc.sorted.gz"
-        )  # 'test/gtex_w_clu/gtex_GTEX-1IDJU-0006-SM-CMKFK.junc.sorted.gz'
-        fout_runlibs.write(foutName + "\n")  # e.g. 'test/gtex_w_clu/gtex_sortedlibs'
-
-        if options.verbose:
-            logger.info(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} Sorting {sample_name}..\n")
-        if len(merges[sample_name]) > 1:
-            if options.verbose:
-                logger.info(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} merging {' '.join(merges[sample_name])}...\n")
-        else:
-            pass
-        fout = gzip.open(
-            foutName, "wt"
-        )  # e.g. 'test/gtex_w_clu/gtex_GTEX-1IDJU-0006-SM-CMKFK.junc.sorted.gz'
-
-        # -------- Process and write junction files --------
-
-        # write header
-        fout.write(f"chrom {sample_name}\n")  # 'chrom GTEX-111VG-0526-SM-5N9BW\n'
-
-        # -------- Gather counts from all junc files of library --------
-        # store in by_chrom: { ('chr1', '+') : { (100, 300) : 5, (500, 700): 10, ... } }
-        for lib in merges[sample_name]:
-            if ".gz" in lib:
-                F = gzip.open(lib)
-            else:
-                F = open(lib)
-
-            for ln in F:  # 1 line: e.g. "chr17\t81701131\t81701534\t.\t1\t+"
-
-                if type(ln) == bytes:
-                    ln = ln.decode("utf-8")  # convert bytes to string
-                lnsplit = ln.split()
-
-                if len(lnsplit) < 6:
-                    logger.error(f"Error in {lib} \n")
-                    continue
-
-                if len(lnsplit) == 12:
-                    (
-                        chrom,
-                        A,
-                        B,
-                        dot,
-                        counts,
-                        strand,
-                        rA,
-                        rb,
-                        rgb,
-                        blockCount,
-                        blockSize,
-                        blockStarts,
-                    ) = lnsplit
-                    if int(blockCount) > 2:
-                        logger.debug("ignored junction with blockCount>2")
-                        continue
-                    Aoff, Boff = blockSize.split(",")[:2]
-                    A, B = int(A) + int(Aoff), int(B) - int(Boff)
-
-                elif len(lnsplit) == 6:
-                    # old leafcutter junctions
-                    chrom, A, B, dot, counts, strand = lnsplit
-                    A, B = int(A), int(B)
-
-                A, B = int(A), int(B) + int(options.offset)  # start, end + offset
-
-                chrom = (chrom, strand)
-                if chrom not in by_chrom:
-                    by_chrom[chrom] = (
-                        {}
-                    )  # store introns from junc file, key: ('chr1', '+')
-
-                intron = (A, B)
-                if intron in by_chrom[chrom]:  # sum up reads by intron from junc files
-                    by_chrom[chrom][intron] += int(counts)
-                else:
-                    by_chrom[chrom][intron] = int(counts)
-
-        # ------- Take clusters from clusters, assign reads -------
-        # reads are from by_chrom (junc files)
-        # For each intron cluster, write fraction for each intron (one intron per line).
-        for clu in cluExons:  # cluExons: { k=cluID : v=[(chrom, start, end)...]}
-            buf = []
-            ks = cluExons[clu]  # eg: [('chr1:+', 827776, 829002), ..] introns of a clu
-            ks.sort()  # no need to version sort within cluster
-
-            # Step 1: sum cluster level reads from each intron
-            # gather (sum) reads for each cluster in clusters, read counts are from junc file (by_chrom)
-            tot = 0  # sum of total read counts per cluster
-            usages = []
-            for exon in ks:
-                chrom, start, end = exon
-                chrom = tuple(
-                    chrom.split(":")
-                )  # convert 'chr3:+' to ('chr3', '+') as in by_chrom
-                start, end = int(start), int(end)
-
-                if chrom not in by_chrom:
-                    pass
-                elif (start, end) in by_chrom[chrom]:
-                    tot += by_chrom[chrom][(start, end)]
-
-            # Step 2: append intron usage fraction to stream buffer
-            for exon in ks:
-                chrom, start, end = exon
-                start, end = int(start), int(end)
-                chrom = tuple(chrom.split(":"))
-                chromID, strand = chrom  # chromID eg: 'chr3'
-
-                intron = (
-                    chromID,
-                    start,
-                    end + 1,
-                    strand,
-                )  # converting to 1-based coordinates
-
-                if chrom not in by_chrom:
-                    # if refined exon chrom is not found in junc file, write 0/cluster_total
-                    buf.append(f"{chromID}:{start}:{end}:clu_{clu}_{strand} 0/{tot}\n")
-                elif (start, end) in by_chrom[chrom]:
-                    # if refind exon is in junc file, write exon reads / cluster_total
-                    buf.append(
-                        f"{chromID}:{start}:{end}:clu_{clu}_{strand} {by_chrom[chrom][(start,end)]}/{tot}\n"
-                    )
-                else:
-                    # if refined exon is not found in junc file, write 0/cluster_total
-                    buf.append(f"{chromID}:{start}:{end}:clu_{clu}_{strand} 0/{tot}\n")
-
-            fout.write("".join(buf))
-        fout.close()
-    fout_runlibs.close()
+    """Create the original per-library files for callers of this individual step."""
+    _junctions.quantify(libl, options, get_sample_name_from_line, sorted_only=True)
 
 
 def merge_files(fnames, fout, options):
@@ -940,7 +618,7 @@ def merge_files(fnames, fout, options):
     fopen = []
     for fname in fnames:  # each file to be merged
         if fname[-3:] == ".gz":
-            fopen.append(gzip.open(fname))
+            fopen.append(read_gzip(fname))
         else:
             fopen.append(open(fname))
 
@@ -1084,7 +762,7 @@ def get_numers(options):
         fname = f"{rundir}/{outPrefix}_perind.constcounts.gz"
         fnameout = f"{rundir}/{outPrefix}_perind_numers.constcounts.gz"
 
-    input_file = gzip.open(fname, "r")
+    input_file = read_gzip(fname, "r")
     fout = gzip.open(fnameout, "wt")
     first_line = True
 
@@ -1115,71 +793,82 @@ def pick_sjc_label(df):
     return chosen.drop('priority')
 
 
+# Values in increasing priority order. The Annot field does not change
+# any entry of the original 16-state (or legacy 8-state) lookup table.
+_LABELS = ('PR', 'UP', 'NE')
+_FLAGS = {'\t'.join(map(str, (a, c, u, p))): 0 if p or c else 2 if u else 1
+          for a in (False, True) for c in (False, True)
+          for u in (False, True) for p in (False, True)}
+_HEADER = 'Gene_name\tIntron_coord\tStrand\tAnnot\tCoding\tUTR\tGencodePC\n'
+# Special CSV values require pandas' conversion rules, including its NA set.
+_CSV_SPECIAL = frozenset(('NA', 'N/A', 'NULL', 'NaN', 'None', 'null', 'nan', 'n/a',
+                          '1.#IND', '1.#QNAN', '-1.#IND', '-1.#QNAN', '-NaN', '-nan',
+                          '#N/A', '#N/A N/A', '#NA', '<NA>', ''))
+
+
+def _read_classifications(f):
+    """Read the unquoted, forward classifier's TSV without a DataFrame."""
+    if f.readline() != _HEADER:
+        return None
+    chosen = {}
+    string_genes = False
+    for line in f:
+        fields = line.rstrip('\n').split('\t', 3)
+        if len(fields) != 4:
+            return None
+        gene, coord, strand, flags = fields
+        rank = _FLAGS.get(flags)
+        if (rank is None or strand not in ('+', '-') or gene in _CSV_SPECIAL
+                or '"' in line or '\0' in line):
+            return None
+        if not string_genes:
+            # All-numeric and all-boolean gene columns retain type inference.
+            string_genes = (gene[0].isalpha() and gene.lower() not in
+                            ('true', 'false', 'inf', 'infinity', 'nan'))
+        key = coord, strand
+        if key not in chosen or rank < chosen[key][0]:
+            chosen[key] = rank, gene
+    if not string_genes:
+        return None
+    result = {}
+    for key in sorted(chosen):
+        rank, gene = chosen.pop(key)
+        result[flatten_tuple(key)] = {'SJClass': _LABELS[rank], 'Gene_name': gene}
+    return result
+
+
 def merge_discordant_logics(sjc_file: str):
-    '''some junctions have multiple classifications. Use conservative approach
-    to merge them.
+    """Preserve coordinate order, class priority and the first gene on ties."""
+    if isinstance(sjc_file, (str, os.PathLike)) and str(sjc_file).endswith('.txt'):
+        with open(sjc_file, encoding='utf-8') as f:
+            result = _read_classifications(f)
+        if result is not None:
+            return result
 
-    OPTIMIZED: Uses vectorized sort + drop_duplicates instead of slow groupby + apply
-    '''
-
-    classifier = {
-        # each bit represents:
-        # is_GTFAnnotatedCoding?  is_GTFAnnotated?  is_LF2AnnotatedCoding?  is_ClosetoUTR?
-        '0000': 'UP', '0001': 'NE', '0010': 'PR', '0011': 'PR',
-        '0100': 'UP', '0101': 'NE', '0110': 'PR', '0111': 'PR',
-        '1000': 'PR', '1001': 'PR', '1010': 'PR', '1011': 'PR',
-        '1100': 'PR', '1101': 'PR', '1110': 'PR', '1111': 'PR'
-    }
-
-    classifer_3bits = {
-        # each bit represents:
-        # is_GTFAnnotated?  is_LF2AnnotatedCoding?  is_ClosetoUTR?
-        '000': 'UP', '001': 'NE', '010': 'PR', '011': 'PR',
-        '100': 'UP', '101': 'NE', '110': 'PR', '111': 'PR',
-    }
-
-    sjc_priority = {'PR': 1, 'UP': 2, 'NE': 3}
+    # Old three-bit files, tabular streams and typed CSV fields use the
+    # original parser. Form numeric codes once instead of joining each row.
+    import pandas as pd
 
     sjc = pd.read_csv(sjc_file, sep="\t")
-
-    # group dt; NOTE:ForwardSpliceJunctionClassifier has an extra Strand column, backward doesn't
-    if 'Strand' in sjc.columns:
-        sjc = sjc[['Gene_name', 'Intron_coord', 'Strand', 'GencodePC', 'Annot', 'Coding', 'UTR']]
-
-        # convert Annotation, Coding, UTR status to SJ categories
-        sjc['SJClass'] = sjc[['GencodePC', 'Annot', 'Coding', 'UTR'
-                              ]].astype(int).astype(str).agg(''.join, axis=1).map(classifier)
-
-        # Vectorized priority selection (replaces slow groupby + apply)
-        sjc['priority'] = sjc['SJClass'].map(sjc_priority)
-        sjc = sjc.sort_values(['Intron_coord', 'Strand', 'priority'])
-        sjc = sjc.drop_duplicates(subset=['Intron_coord', 'Strand'], keep='first')
-        sjc = sjc[['Intron_coord', 'Strand', 'SJClass', 'Gene_name']]
-
-        # convert df to dict
-        sjc = sjc.set_index(['Intron_coord', 'Strand']).to_dict(orient='index')
-    else:
-        sjc = sjc[['Gene_name', 'Intron_coord', 'Annot', 'Coding', 'UTR']]
-
-        # convert Annotation, Coding, UTR status to SJ categories
-        sjc['SJClass'] = sjc[['Annot', 'Coding', 'UTR'
-                              ]].astype(int).astype(str).agg(''.join, axis=1).map(classifer_3bits)
-
-        # Vectorized priority selection (replaces slow groupby + apply)
-        sjc['priority'] = sjc['SJClass'].map(sjc_priority)
-        sjc = sjc.sort_values(['Intron_coord', 'priority'])
-        sjc = sjc.drop_duplicates(subset=['Intron_coord'], keep='first')
-        sjc = sjc[['Intron_coord', 'SJClass', 'Gene_name']]
-
-        # convert df to dict
-        sjc = sjc.set_index('Intron_coord').to_dict(orient='index')
-
-    sjc = {flatten_tuple(k): v for k, v in sjc.items()}
-
-    # sjc is a dictionary with:
-    # - keys: intron coordinates, e.g. ('chr1', 1000, 2000, '+') or ('chr1', 1000, 2000) for backward
-    # - values: a dictionary e.g. {'SJClass': 'UP', 'Gene_name': 'DNMBP'}
-    return sjc
+    forward = 'Strand' in sjc
+    keys = ['Intron_coord', 'Strand'] if forward else ['Intron_coord']
+    flags = (['GencodePC'] if forward else []) + ['Annot', 'Coding', 'UTR']
+    sjc = sjc[['Gene_name', *keys, *flags]]
+    bits = sjc[flags].astype(int)
+    if bits.empty:
+        # Keep pandas' version-specific behavior for a header-only file.
+        sjc['SJClass'] = bits.astype(str).agg(''.join, axis=1).map({})
+    code = bits[flags[0]]
+    for name in flags[1:]:
+        code = code * 2 + bits[name]
+    valid = ((bits == 0) | (bits == 1)).all(axis=1)
+    sjc['SJClass'] = code.where(valid).map({
+        i: 'PR' if i & 10 else 'NE' if i & 1 else 'UP' for i in range(1 << len(flags))
+    })
+    sjc['priority'] = sjc['SJClass'].map({'PR': 1, 'UP': 2, 'NE': 3})
+    sjc = sjc.sort_values([*keys, 'priority']).drop_duplicates(keys, keep='first')
+    sjc = sjc[[*keys, 'SJClass', 'Gene_name']].set_index(keys).to_dict(orient='index')
+    return {flatten_tuple(k): v for k, v in sjc.items()}
 
 
 def flatten_tuple(t):
@@ -1242,7 +931,7 @@ def validate_gtf_requirements(gtf_file, options, CheckRequirementsEveryNLines=No
     # Parse GTF file
     try:
         if gtf_file.endswith('.gz'):
-            file_handle = gzip.open(gtf_file, 'rt')
+            file_handle = read_gzip(gtf_file, 'rt')
         else:
             file_handle = open(gtf_file, 'r')
             
@@ -1376,8 +1065,10 @@ def validate_gtf_requirements(gtf_file, options, CheckRequirementsEveryNLines=No
         )
         null_counts = {opt: 0 for opt in attrs_to_check}
         total_data_lines = 0
+        keys = tuple(attrs_to_check.values())
+        full = (1 << len(keys)) - 1
         try:
-            opener = gzip.open if gtf_file.endswith('.gz') else open
+            opener = read_gzip if gtf_file.endswith('.gz') else open
             with opener(gtf_file, 'rt') as fh:
                 for line in fh:
                     if line.startswith('#') or not line.strip():
@@ -1386,23 +1077,11 @@ def validate_gtf_requirements(gtf_file, options, CheckRequirementsEveryNLines=No
                     if len(fields) < 9:
                         continue
                     total_data_lines += 1
-                    attrs_str = fields[8]
-                    parsed = {}
-                    for attr_pair in attrs_str.split(';'):
-                        attr_pair = attr_pair.strip()
-                        if not attr_pair:
-                            continue
-                        if '"' in attr_pair:
-                            parts = attr_pair.split('"')
-                            if len(parts) >= 2:
-                                parsed[parts[0].strip()] = parts[1]
-                        else:
-                            parts = attr_pair.split(None, 1)
-                            if len(parts) == 2:
-                                parsed[parts[0]] = parts[1]
-                    for opt, attr in attrs_to_check.items():
-                        if not parsed.get(attr, '').strip():
-                            null_counts[opt] += 1
+                    present = gtf_present(fields[8], keys)
+                    if present != full:
+                        for i, opt in enumerate(attrs_to_check):
+                            if not present & (1 << i):
+                                null_counts[opt] += 1
         except Exception as e:
             logger.warning(f"Could not verify attribute completeness: {e}\n")
 
@@ -1437,7 +1116,7 @@ def validate_gtf_requirements(gtf_file, options, CheckRequirementsEveryNLines=No
 def has_cds_feature(gtf_file: str) -> bool:
     """Detect if any CDS feature exists in the GTF (streaming)."""
     try:
-        opener = gzip.open if gtf_file.endswith('.gz') else open
+        opener = read_gzip if gtf_file.endswith('.gz') else open
         with opener(gtf_file, 'rt') as fh:
             for line in fh:
                 if not line or line.startswith('#'):
@@ -1483,6 +1162,7 @@ def validate_or_reformat_gtf(gtf_file, options):
             logger.warning("Reformatting gtf is experimental; please check output GTF carefully.")
             logger.warning("Running Transcript_tools to reformat gtf with arguments:\n" + arg_str)
             # Call main with a list of args
+            from leafcutter2 import transcript_tools as Transcript_tools
             Transcript_tools.main(shlex.split(arg_str))
         except SystemExit as e:
             logger.error(f"Transcript_tools exited with status {e.code}")
@@ -1492,6 +1172,16 @@ def validate_or_reformat_gtf(gtf_file, options):
             raise SystemExit(1)
         options.annot = reformatted
         return validate_gtf_requirements(options.annot, options, CheckRequirementsEveryNLines=1000)
+
+def _read_sd(reads):
+    # statistics.stdev uses an exact rational variance on integer counts.
+    # Keep its final correctly rounded square root without Fraction objects.
+    n = len(reads)
+    if sys.version_info < (3, 11) or n < 2:
+        return stdev(reads)
+    total = sum(reads)
+    return _float_sqrt_of_frac(n * sum(x * x for x in reads) - total * total, n * (n - 1))
+
 
 def annotate_noisy(options):
     """Annotate introns
@@ -1567,10 +1257,11 @@ def annotate_noisy(options):
                     "_perind.constcounts", ".junction_counts.const"
                 )  # eg: run/out_perind_numers.counts.noise.gz
 
-    foutdiag = gzip.open(noisydiag, "wt")
-    foutdiagnumers = gzip.open(numersdiag, "wt")
+    level = getattr(options, 'gzip_level', 1)
+    foutdiag = gzip.open(noisydiag, "wt", compresslevel=level)
+    foutdiagnumers = gzip.open(numersdiag, "wt", compresslevel=level)
 
-    F = gzip.open(fname)
+    F = read_gzip(fname)
     ln = F.readline().decode()
     foutdiag.write(ln)
     foutdiagnumers.write(ln)
@@ -1599,11 +1290,14 @@ def annotate_noisy(options):
         else:
             intronid = chrom, int(s), int(e)
 
-        fractions = [x.split("/") for x in ln[1:]]
-        usages = [int(f[0]) / (float(f[1]) + 0.1) for f in fractions] # intron usage ratios
-        reads = [int(f[0]) for f in fractions]  # numerators
+        reads, usages = [], []
+        for cell in ln[1:]:
+            pair = cell.split("/")
+            count = int(pair[0])
+            usages.append(count / (float(pair[1]) + 0.1))
+            reads.append(count)
         if num_samples > 1:
-            sdreads = stdev(reads)  # standard deviation of read counts across samples
+            sdreads = _read_sd(reads)  # standard deviation of read counts across samples
         else:
             sdreads = 0
             minreadstd = -1
@@ -1641,7 +1335,7 @@ def annotate_noisy(options):
     logger.info(f"Filtered out {N_skipped_introns} introns with stdev(reads) < {minreadstd} or zero usage.\n")
 
 
-def main(options, libl):
+def main(options, libl, *, cli=False):
     
     if not os.path.exists(options.rundir):
         os.mkdir(options.rundir)
@@ -1653,16 +1347,23 @@ def main(options, libl):
         perind_file = options.counts_file
         logger.info(f"Using provided counts file: {perind_file}\n")
     else:
-        # Run full pipeline to generate counts
-        if options.cluster == None:
-            pool_junc_reads(libl, options)
-            refine_clusters(options)
-            addlowusage(options)
+        # Only a newly pooled catalog can reuse filtered input. Externally
+        # supplied clusters retain the separate quantification rules.
+        with tempfile.SpooledTemporaryFile(max_size=1 << 20) as spool:
+            cache = None
+            if options.cluster is None:
+                cache = _junctions.PooledCounts(spool)
+                pool_junc_reads(libl, options, cache)
+                refine_clusters(options)
+                addlowusage(options)
 
-        sort_junctions(libl, options)
-        merge_junctions(options)
-        get_numers(options)
-        
+            _junctions.quantify(
+                libl, options, get_sample_name_from_line, cache=cache,
+                keep_sorted=not cli or options.keeptemp,
+                keep_numerators=(not cli or options.keepleafcutter1 or options.const
+                                 or options.annot is None or options.genome is None))
+        del cache
+
         # Set perind_file to generated file
         if not options.const:
             perind_file = f"{options.rundir}/{options.outprefix}_perind.counts.gz"
@@ -1839,6 +1540,11 @@ def main_cli():
     )
 
     parser.add_argument(
+        "--gzip-level", type=int, choices=range(10), default=1,
+        help="gzip level for junction counts and ratios (default 1, upstream 9)",
+    )
+
+    parser.add_argument(
         "-T",
         "--keeptemp",
         dest="keeptemp",
@@ -1967,38 +1673,14 @@ def main_cli():
             
             libl.append(line)  # Keep the full line (with optional sample name)
 
-    main(options, libl)
+    main(options, libl, cli=True)
 
     if not options.keeptemp:
         logger.info("Remove generated temp files... \n")
         
-        sortedlibs_file = os.path.join(options.rundir, options.outprefix) + "_sortedlibs"
-        
-        # Check if the sortedlibs file exists before trying to process it
-        if os.path.exists(sortedlibs_file):
-            try:
-                with open(sortedlibs_file) as f:
-                    for tmp in [ln.strip() for ln in f.readlines()]:
-                        if os.path.exists(tmp):
-                            try:
-                                os.remove(tmp)
-                                if options.verbose:
-                                    logger.info(f"Removed {tmp}")
-                            except Exception as e:
-                                logger.warning(f"Warning: Could not remove {tmp}: {e}\n")
-                        else:
-                            if options.verbose:
-                                logger.info(f"File {tmp} already removed or doesn't exist\n")
-                
-                # Remove the sortedlibs file itself
-                os.remove(sortedlibs_file)
-            except Exception as e:
-                logger.warning(f"Warning: Could not process {sortedlibs_file}: {e}\n")
-        else:
-            logger.warning(f"{sortedlibs_file} not found\n")
-        
+        # Batched counting never creates sorted libraries in this mode.
         # Clean up clustering files if they exist
-        if options.cluster == None:
+        if options.cluster is None and not options.counts_file:
             pooled_file = f"{options.rundir}/clustering/{options.outprefix}_pooled"
             refined_file = f"{options.rundir}/clustering/{options.outprefix}_refined"
             
@@ -2032,17 +1714,11 @@ def main_cli():
             # Only remove files if they were generated (not using provided counts file)
             if not options.counts_file:
                 perind_file = os.path.join(options.rundir, options.outprefix) + "_perind.counts.gz"
-                numers_file = os.path.join(options.rundir, options.outprefix) + "_perind_numers.counts.gz"
-                
                 if os.path.exists(perind_file):
                     os.remove(perind_file)
                     if options.verbose:
                         logger.info(f"Removed {perind_file}")
                 
-                if os.path.exists(numers_file):
-                    os.remove(numers_file)
-                    if options.verbose:
-                        logger.info(f"Removed {numers_file}")
             else:
                 if options.verbose:
                     logger.info("Skipping LeafCutter1 file removal - used provided counts file\n")

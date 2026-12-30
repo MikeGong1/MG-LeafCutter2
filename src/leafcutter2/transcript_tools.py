@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 
 import sys
+from bisect import bisect_left, bisect_right
 import bedparse
 import argparse
 import gzip
@@ -10,7 +11,7 @@ import subprocess
 from io import StringIO
 from collections import defaultdict
 import shutil
-import pandas as pd
+from leafcutter2._coding import reference
 import csv
 import logging
 import tempfile
@@ -23,6 +24,7 @@ import random
 def reorder_gtf(gtf_stringio, output_gtf, mode='w'):
     """Reorder GTF lines by gene and transcript, ensuring correct hierarchical sorting,
     and write to output file."""
+    import pandas as pd
     # Read the GTF data into a pandas DataFrame
     columns = ['seqname', 'source', 'feature', 'start', 'end', 'score', 'strand', 'frame', 'attribute']
     # Explicit dtypes to avoid DtypeWarning (score/frame can be '.' or numeric)
@@ -270,16 +272,15 @@ def score_kozak_window(marked_sequence, pssm=None, before=6, after=4):
         return 'NA'
 
 def count_bars_until_n_position(sequence, n):
-    bar_count = 0
-    non_bar_count = 0
-    for i,char in enumerate(sequence):
-        if non_bar_count == n:
-            break
-        if char == "|":
-            bar_count += 1
-        else:
-            non_bar_count += 1
-    return bar_count
+    if n < 0:
+        return sequence.count('|')
+    bars = sequence.count('|', 0, n)
+    end = n
+    while end < n + bars:
+        new_end = n + bars
+        bars += sequence.count('|', end, new_end)
+        end = new_end
+    return bars
 
 def AddORF_Marks(sequence, StartMarkBasePosition=None, StopMarkBasePosition=None):
     """
@@ -383,21 +384,19 @@ def insert_marks_for_longset_ORF(sequence, require_ATG=True, require_STOP=True, 
     else:
         regex = r"(?=(\|?(?:(?!\|?T\|?A\|?A|\|?T\|?A\|?G|\|?T\|?G\|?A)\|?[ACGTN]\|?[ACGTN]\|?[ACGTN])*(?:\|?T\|?A\|?A|\|?T\|?A\|?G|\|?T\|?G\|?A)*))"
     
-    all_orfs = re.findall(regex, sequence, flags=re.IGNORECASE)
-    
-    # Filter ORFs by minimum length and find the longest
-    valid_orfs = []
-    for orf_match in all_orfs:
-        # Calculate ORF length without splice junction markers
-        clean_orf = re.sub(r'[\^\|\*]', '', orf_match)
-        orf_length_codons = len(clean_orf) // 3
-        
-        if orf_length_codons >= min_ORF_len:
-            valid_orfs.append((orf_match, len(orf_match)))
-    
-    if valid_orfs:
-        # Get the longest valid ORF
-        longest_orf_match = max(valid_orfs, key=lambda x: x[1])[0]
+    # Preserve the longest *marked* span and the first tie without retaining
+    # all overlapping matches. The length filter ignores splice markers.
+    best = None
+    best_length = -1
+    for match in re.finditer(regex, sequence, flags=re.IGNORECASE):
+        start, end = match.span(1)
+        length = end - start
+        if length > best_length and (length - sequence.count('|', start, end)) // 3 >= min_ORF_len:
+            best = match
+            best_length = length
+
+    if best is not None:
+        longest_orf_match = best.group(1)
         start_codon_pos = sequence.find(longest_orf_match)
         
         # Handle marking based on whether stop codon is present/required
@@ -474,80 +473,40 @@ def insert_marks_for_defined_ORF(sequence, start_codon_pos=None):
 # insert_marks_for_defined_ORF("GGGATGAAAGGGAAA|GGG|T|AA|GGGAAA", 3)
 # insert_marks_for_defined_ORF("GGGATGAAAGGGAAA|GGG|TT|AA|GGGAAA", 3)
 
+_MARKERS = re.compile(r'[|^*]')
+_CLEAN = str.maketrans('', '', '|^*')
+_START = re.compile('ATG')
+_STOP = re.compile('T(?:AA|AG|GA)')
+
+
 def find_uorfs(seq):
-    junk = {"|", "^", "*"}
-    stops = {"TAA", "TAG", "TGA"}
+    """Return the original spans, grouped by frame and longest first."""
+    caret = seq.index('^')
+    start_limit = len(seq[:caret].translate(_CLEAN))
+    clean = seq.translate(_CLEAN).upper()
+    marks = [m.start() - i for i, m in enumerate(_MARKERS.finditer(seq))]
+    stops = [[], [], []]
+    for m in _STOP.finditer(clean):
+        stops[m.start() % 3].append(m.start())
 
-    # --- strip junk for matching, but keep map back to original ---
-    clean = []
-    clean_map = []
-    for i, c in enumerate(seq):
-        if c not in junk:
-            clean.append(c.upper())
-            clean_map.append(i)
-
-    clean = "".join(clean)
-
-    # --- main ORF start boundary in clean coordinates ---
-    main_start_pos = seq.index("^")
-    main_start_clean = sum(1 for x in seq[:main_start_pos] if x not in junk)
-
-    raw_hits = []
-
-    # --- find all start→stop ORFs before ^ ---
-    for i in range(0, main_start_clean - 2):
-        if clean[i:i+3] == "ATG":
-
-            # find first in-frame stop
-            stop_pos = None
-            for j in range(i+3, len(clean)-2, 3):
-                codon = clean[j:j+3]
-                if codon in stops:
-                    stop_pos = j + 3  # exclusive
-                    break
-            if stop_pos is None:
-                continue
-
-            start_orig = clean_map[i]
-            end_orig   = clean_map[stop_pos-1]
-
-            raw_hits.append((i, stop_pos, start_orig, end_orig))
-
-    # ==========================================================
-    #     REMOVE in-frame ORFs that are fully contained inside
-    # ==========================================================
-
-    # Group ORFs by frame
-    by_frame = {0: [], 1: [], 2: []}
-    for cstart, cend, ostart, oend in raw_hits:
-        frame = cstart % 3
-        by_frame[frame].append((cstart, cend, ostart, oend))
-
-    final_hits = []
-
-    for frame, hits in by_frame.items():
-        # sort by cleaned-coordinate length descending
-        hits.sort(key=lambda x: (x[1] - x[0]), reverse=True)
-
-        kept = []
-        for h in hits:
-            cstart, cend, ostart, oend = h
-
-            # reject if fully contained in any kept hit (same frame only)
-            contained = False
-            for k in kept:
-                kcstart, kcend, _, _ = k
-                if kcstart <= cstart and cend <= kcend:
-                    contained = True
-                    break
-
-            if not contained:
-                kept.append(h)
-
-        final_hits.extend(kept)
-
-    # return actual sequence segments
-    return [seq[o_start:o_end+1] for _, _, o_start, o_end in final_hits]
+    # In one frame, starts sharing the first downstream stop are nested.
+    # Only the earliest is retained. Starts after it and before the next
+    # stop are disjoint, so no pairwise containment tests are needed.
+    frames = [[], [], []]
+    for m in _START.finditer(clean, 0, start_limit):
+        start = m.start()
+        frame = start % 3
+        positions = stops[frame]
+        i = bisect_left(positions, start + 3)
+        if i < len(positions):
+            end = positions[i] + 3
+            if not frames[frame] or frames[frame][-1][1] != end:
+                frames[frame].append((start, end))
+    result = []
+    for hits in frames:
+        for a, b in sorted(hits, key=lambda x: x[0] - x[1]):
+            result.append(seq[a + bisect_right(marks, a):b + bisect_left(marks, b)])
+    return result
 
 
 def Analyze_uORFs(sequence, bedline, pssm=None):
@@ -566,14 +525,16 @@ def Analyze_uORFs(sequence, bedline, pssm=None):
     uorf_seqs = find_uorfs(sequence)
     if not uorf_seqs:
         return "", "", "", "", "", ""
-    clean_main_start = len(re.sub(r'[\^\|\*]', '', sequence[:main_orf_index]))
+    markers = [m.start() for m in _MARKERS.finditer(sequence)]
+    clean_main_start = main_orf_index - bisect_left(markers, main_orf_index)
+    without_caret = sequence.replace('^', '')
     starts, stops, classes, lengths, relpos, scores = [], [], [], [], [], []
     for uorf in uorf_seqs:
         uorf_start_marked = sequence.find(uorf)
         uorf_end_marked = uorf_start_marked + len(uorf)
         classification = "uORF" if uorf_end_marked <= main_orf_index else "Overlapping_uORF"
-        clean_start = len(re.sub(r'[\^\|\*]', '', sequence[:uorf_start_marked]))
-        clean_end = len(re.sub(r'[\^\|\*]', '', sequence[:uorf_end_marked])) - 1
+        clean_start = uorf_start_marked - bisect_left(markers, uorf_start_marked)
+        clean_end = uorf_end_marked - bisect_left(markers, uorf_end_marked) - 1
         try:
             gstart = get_absolute_pos(bedline, clean_start)
         except Exception:
@@ -583,7 +544,7 @@ def Analyze_uORFs(sequence, bedline, pssm=None):
         except Exception:
             gstop = None
         relative_position = clean_start - clean_main_start
-        aa_len = len(re.sub(r'[\^\|\*]', '', uorf)) // 3
+        aa_len = (clean_end + 1 - clean_start) // 3
         starts.append(str(int(gstart)) if gstart is not None else "")
         stops.append(str(int(gstop)) if gstop is not None else "")
         classes.append(classification)
@@ -591,7 +552,7 @@ def Analyze_uORFs(sequence, bedline, pssm=None):
         relpos.append(str(int(relative_position)))
         # build a temporary sequence with '^' at uORF start for scoring
         try:
-            temp_seq = AddORF_Marks(sequence.replace('^', ''), StartMarkBasePosition=clean_start, StopMarkBasePosition=None)
+            temp_seq = AddORF_Marks(without_caret, StartMarkBasePosition=clean_start, StopMarkBasePosition=None)
             scores.append(score_kozak_window(temp_seq, pssm=pssm))
         except Exception:
             scores.append('NA')
@@ -615,9 +576,10 @@ def get_NMD_detective_B_classification(sequence):
     """
     sequence should be marked with '^' for start, '*' for stop, and '|' for splice juncs
     """
+    if "^" not in sequence:
+        return "No CDS"
     CDS = re.search(r"\^(\w+)\**", sequence.replace("|", ""))
-    InternalStopExon = re.search(r"(^|\|)([\^ACGTNacgtn]*\*[ACGTNacgtn]*)\|", sequence)
-    if "^" not in sequence or CDS == None:
+    if CDS is None:
         return "No CDS"
     elif re.search(r"\^[\w|]+$", sequence):
         return "No stop"
@@ -625,7 +587,8 @@ def get_NMD_detective_B_classification(sequence):
         return "Last exon"
     elif len(CDS.group(1)) <= 125:
         return "Start proximal"
-    elif len(InternalStopExon.group(2)) >= 407:
+    InternalStopExon = re.search(r"(^|\|)([\^ACGTNacgtn]*\*[ACGTNacgtn]*)\|", sequence)
+    if len(InternalStopExon.group(2)) >= 407:
         return "Long exon"
     elif re.search(r"\*[ACGTNacgtn]{0,50}\|[ACGTNacgtn]+$", sequence):
         return "50 nt rule"
@@ -654,26 +617,22 @@ def get_NMD_detective_B_classification_color(NMD_detective_B_classification):
         return "#252525"
 
 def calculate_frames(bedline):
-    """Calculate the frame for each CDS block."""
-    CDS_bed12 = bedline.cds()
-    if CDS_bed12:
+    """Calculate frames directly from the CDS block lengths in transcript order."""
+    cds = bedline.cds()
+    if cds:
+        lengths = list(map(int, cds.exLengths.split(',')))
         frames = []
-        current_frame = 0
-        bed6_blocks = list(CDS_bed12.bed12tobed6())
-        if bedline.strand == '+':
-            for cds in bed6_blocks:
-                frames.append(current_frame)
-                block_length = cds.end - cds.start
-                current_frame = (current_frame + block_length) % 3
-        elif bedline.strand == '-':
-            for cds in reversed(bed6_blocks):
-                frames.insert(0, current_frame)
-                block_length = cds.end - cds.start
-                current_frame = (current_frame + block_length) % 3
-        # Adjusting the frames gets the right answer below. haven't figured out why. but i'm sure it makes the function work.
-        frames = [2 if frame == 1 else 1 if frame == 2 else frame for frame in frames]
+        frame = 0
+        if bedline.strand == '-':
+            lengths.reverse()
+        for length in lengths:
+            frames.append(frame)
+            frame = (frame - length) % 3
+        if bedline.strand == '-':
+            frames.reverse()
         return frames
-    
+
+
 def extract_codon(bedline, codon_type='start'):
     """
     Extract the start or stop codon from a BED12 object.
@@ -685,11 +644,11 @@ def extract_codon(bedline, codon_type='start'):
     Returns:
         bedparse.bedline: A BED12 object representing the codon.
     """
-    if bedline.cds() is None:
+    CDS_bed12 = bedline.cds()
+    if CDS_bed12 is None:
         raise ValueError("The BED line does not contain any CDS region.")
 
-    CDS_bed12 = bedline.cds()
-    bed6_blocks = list(CDS_bed12.bed12tobed6())
+    bed6_blocks = CDS_bed12.bed12tobed6()
     
     if codon_type == 'start':
         codon_blocks = []
@@ -957,6 +916,82 @@ def _open_bgzip_aware(path, text_mode=True):
     # fallback to regular open
     return open(path, 'w' if text_mode else 'wb')
 
+class _Transcript(bedparse.bedline):
+    """One immutable input or translated transcript for this CLI iteration."""
+
+    def cds(self, ignoreCDSonly=False):
+        if ignoreCDSonly:
+            return super().cds(True)
+        if not hasattr(self, '_cds'):
+            self._cds = super().cds()
+        return self._cds
+
+    def utr(self, which=None):
+        if not hasattr(self, '_utr'):
+            self._utr = {}
+        if which not in self._utr:
+            self._utr[which] = super().utr(which)
+        return self._utr[which]
+
+
+class _Features:
+    """Keep one attribute string per transcript until its gene type is known."""
+
+    def __init__(self):
+        self.groups = defaultdict(list)
+        self.genes = {}
+        self.transcripts = {}
+        self.index = 0
+
+    def transcript(self, gene, tx, bed, source, attributes):
+        # A single marker per attribute occurrence retains even the duplicated
+        # attribute string on CDS rows in the original published implementation.
+        key = bed.chr, gene, bed.strand, tx
+        self.add(key, gtf_formatted_bedline_tx(bed, source, '\x01'), attributes)
+        self.add(key, gtf_formatted_bedline_exons(bed, source, '\x01'), attributes)
+        self.add(key, gtf_formatted_bedline_cds(bed, source, '\x01'), attributes)
+        if '_NF' not in attributes:
+            self.add(key, gtf_formatted_bedline_utr_start_stop(bed, source, '\x01'), attributes)
+
+    def add(self, key, text, attributes):
+        chrom, gene, strand, tx = key
+        group = self.groups[key]
+        for line in text.splitlines():
+            fields = line.split('\t', 5)
+            start, end = int(fields[3]), int(fields[4])
+            group.append((start, end, self.index, line, attributes))
+            self.index += 1
+            self.genes[gene] = min(start, self.genes.get(gene, start))
+            if tx is not None:
+                self.transcripts[tx] = min(start, self.transcripts.get(tx, start))
+
+    def write(self, output, types, coordinate_sort):
+        def hierarchy(key):
+            chrom, gene, strand, tx = key
+            # As in groupby('gene_id') and groupby('transcript_id'), minima
+            # are global even for IDs found on multiple chromosomes.
+            return (chrom, self.genes[gene], gene, strand, tx is not None,
+                    self.transcripts.get(tx, self.genes[gene]), tx)
+
+        def ordered():
+            if coordinate_sort:
+                rows = [(key[0], row[:3], key[1], row) for key, values in self.groups.items()
+                        for row in values]
+                rows.sort()
+                for _, _, gene, row in rows:
+                    yield gene, row
+            else:
+                for key in sorted(self.groups, key=hierarchy):
+                    for row in sorted(self.groups[key], key=lambda row: row[0]):
+                        yield key[1], row
+
+        for gene, (_, _, _, line, attributes) in ordered():
+            line = line.replace('\x01', attributes)
+            if 'gene_type' not in line:
+                line = line.rstrip() + f' gene_type "{types.get(gene, "unknown_gene_type")}";'
+            output.write(line + '\n')
+
+
 def main(args=None):
     args = parse_args(args)
     setup_logging(args.verbose)
@@ -992,7 +1027,7 @@ def main(args=None):
         logging.info("No extra attributes provided.")
 
     # Open the FASTA file using pyfastx
-    fasta_obj = pyfastx.Fasta(args.fasta_in)
+    fasta_obj = reference(pyfastx.Fasta(args.fasta_in))
 
     # Handle attribute extraction based on input type and inference approaches
     if args.input_type == "gtf":
@@ -1044,12 +1079,11 @@ def main(args=None):
     
     # Initialize GTF-specific variables only if GTF output is requested
     if args.gtf_out:
-        gtf_stringio = StringIO()
+        features = _Features()
         # Initialize an empty dictionary to keep coordinates of each transcript for each gene. Will need to write out gene coordinates as most extensive span of child transcripts on each chromosome:strand pair, because some genes appear on more than one chromosome, (eg X and Y in Gencode gtf), or even on the same chromosome but different strands (eg some TRNAA gene appears on chr6 + strand and chr6 - strand in human RefSeq annotations from UCSC)
         gene_coords_dict = defaultdict(lambda: defaultdict(lambda: defaultdict(lambda : defaultdict(set))))
         # gene_coords_dict[gene_id][transcript.chr][transcript.strand]['end'] = SetOfTranscriptEnds
     else:
-        gtf_stringio = None
         gene_coords_dict = None
     
     # Always initialize gene_types_dict - needed for both GTF and BED output
@@ -1100,6 +1134,12 @@ def main(args=None):
         logging.error(f"Failed to initialize Kozak PSSM: {e}")
         pssm = None
 
+    if pssm is not None:
+        # The matrix and the original sampling stream are unchanged. Reuse
+        # Biopython scores for identical windows within this invocation.
+        from functools import lru_cache
+        pssm.calculate = lru_cache(maxsize=4096)(pssm.calculate)
+
     for i,l in enumerate(bed12.splitlines()):
         if i >= 0:
             if i % 1000 == 0: logging.debug(f'processed {i} trancsripts for output...')
@@ -1117,7 +1157,7 @@ def main(args=None):
                 transcript_type = lsplit[args.bed12_column_indexes[2] - 1]  # transcript_type
                 gene_type = lsplit[args.bed12_column_indexes[3] - 1]        # gene_type
                 extra_attribute_values = []  # BED12 doesn't have extra attributes by default
-            transcript = bedparse.bedline(lsplit[0:12])
+            transcript = _Transcript(lsplit[0:12])
             if not Is_bedline_complete(transcript):
                 continue
             source = "input_gtf"
@@ -1134,17 +1174,17 @@ def main(args=None):
                         source = "LongestORF_NoStopRequired"
                         sequence = insert_marks_for_longset_ORF(transcript.extract_sequence(fasta_obj), require_STOP = False)
                         thickStart, thickStop = get_thickStart_thickStop_from_marked_seq(transcript, sequence)
-                        transcript_out = bedparse.bedline([transcript.chr, transcript.start, transcript.end, transcript.name, transcript.score, transcript.strand, thickStart, thickStop, transcript.color, transcript.nEx, transcript.exLengths, transcript.exStarts])
+                        transcript_out = _Transcript([transcript.chr, transcript.start, transcript.end, transcript.name, transcript.score, transcript.strand, thickStart, thickStop, transcript.color, transcript.nEx, transcript.exLengths, transcript.exStarts])
                     elif transcript.cds() and not transcript.utr(which=5) and transcript.utr(which=3):
                         source = "LongestORF_NoStartRequired"
                         sequence = insert_marks_for_longset_ORF(transcript.extract_sequence(fasta_obj), require_STOP = False)
                         thickStart, thickStop = get_thickStart_thickStop_from_marked_seq(transcript, sequence)
-                        transcript_out = bedparse.bedline([transcript.chr, transcript.start, transcript.end, transcript.name, transcript.score, transcript.strand, thickStart, thickStop, transcript.color, transcript.nEx, transcript.exLengths, transcript.exStarts])
+                        transcript_out = _Transcript([transcript.chr, transcript.start, transcript.end, transcript.name, transcript.score, transcript.strand, thickStart, thickStop, transcript.color, transcript.nEx, transcript.exLengths, transcript.exStarts])
                     else:
                         source = "LongestORF_NeitherRequired"
                         sequence = insert_marks_for_longset_ORF(transcript.extract_sequence(fasta_obj), require_ATG=False, require_STOP = False)
                         thickStart, thickStop = get_thickStart_thickStop_from_marked_seq(transcript, sequence)
-                        transcript_out = bedparse.bedline([transcript.chr, transcript.start, transcript.end, transcript.name, transcript.score, transcript.strand, thickStart, thickStop, transcript.color, transcript.nEx, transcript.exLengths, transcript.exStarts])
+                        transcript_out = _Transcript([transcript.chr, transcript.start, transcript.end, transcript.name, transcript.score, transcript.strand, thickStart, thickStop, transcript.color, transcript.nEx, transcript.exLengths, transcript.exStarts])
                     NMDFinderB = get_NMD_detective_B_classification(sequence)
                 elif args.translation_approach == 'B':
                     sequence = transcript.extract_sequence(fasta_obj, AddMarksForORF=True)
@@ -1157,25 +1197,25 @@ def main(args=None):
                         source = "FirstORF_NoStopRequired"
                         sequence = insert_marks_for_first_ORF(transcript.extract_sequence(fasta_obj), require_STOP = False, min_ORF_len = args.min_new_ORF_length)
                         thickStart, thickStop = get_thickStart_thickStop_from_marked_seq(transcript, sequence)
-                        transcript_out = bedparse.bedline([transcript.chr, transcript.start, transcript.end, transcript.name, transcript.score, transcript.strand, thickStart, thickStop, transcript.color, transcript.nEx, transcript.exLengths, transcript.exStarts])
+                        transcript_out = _Transcript([transcript.chr, transcript.start, transcript.end, transcript.name, transcript.score, transcript.strand, thickStart, thickStop, transcript.color, transcript.nEx, transcript.exLengths, transcript.exStarts])
                     NMDFinderB = get_NMD_detective_B_classification(sequence)
                 elif args.translation_approach == 'D':
                     source = "FirstORF_NoStopRequired"
                     sequence = insert_marks_for_first_ORF(transcript.extract_sequence(fasta_obj), require_STOP = False, min_ORF_len = args.min_new_ORF_length)
                     thickStart, thickStop = get_thickStart_thickStop_from_marked_seq(transcript, sequence)
-                    transcript_out = bedparse.bedline([transcript.chr, transcript.start, transcript.end, transcript.name, transcript.score, transcript.strand, thickStart, thickStop, transcript.color, transcript.nEx, transcript.exLengths, transcript.exStarts])
+                    transcript_out = _Transcript([transcript.chr, transcript.start, transcript.end, transcript.name, transcript.score, transcript.strand, thickStart, thickStop, transcript.color, transcript.nEx, transcript.exLengths, transcript.exStarts])
                     NMDFinderB = get_NMD_detective_B_classification(sequence)
                 elif args.translation_approach == 'E':
                     source = "LongestORF_WithMinLength"
                     sequence = insert_marks_for_longset_ORF(transcript.extract_sequence(fasta_obj), require_ATG=True, require_STOP=True, min_ORF_len=args.min_new_ORF_length)
                     thickStart, thickStop = get_thickStart_thickStop_from_marked_seq(transcript, sequence)
-                    transcript_out = bedparse.bedline([transcript.chr, transcript.start, transcript.end, transcript.name, transcript.score, transcript.strand, thickStart, thickStop, transcript.color, transcript.nEx, transcript.exLengths, transcript.exStarts])
+                    transcript_out = _Transcript([transcript.chr, transcript.start, transcript.end, transcript.name, transcript.score, transcript.strand, thickStart, thickStop, transcript.color, transcript.nEx, transcript.exLengths, transcript.exStarts])
                     NMDFinderB = get_NMD_detective_B_classification(sequence)
                 elif args.translation_approach == 'F':
                     source = "LongestORF_NoStopRequired"
                     sequence = insert_marks_for_longset_ORF(transcript.extract_sequence(fasta_obj), require_ATG=True, require_STOP=False, min_ORF_len=args.min_new_ORF_length)
                     thickStart, thickStop = get_thickStart_thickStop_from_marked_seq(transcript, sequence)
-                    transcript_out = bedparse.bedline([transcript.chr, transcript.start, transcript.end, transcript.name, transcript.score, transcript.strand, thickStart, thickStop, transcript.color, transcript.nEx, transcript.exLengths, transcript.exStarts])
+                    transcript_out = _Transcript([transcript.chr, transcript.start, transcript.end, transcript.name, transcript.score, transcript.strand, thickStart, thickStop, transcript.color, transcript.nEx, transcript.exLengths, transcript.exStarts])
                     NMDFinderB = get_NMD_detective_B_classification(sequence)
             except NameError as e:
                 logging.error(f"NameError encountered while processing transcript {transcript.name}: {e}")
@@ -1195,7 +1235,6 @@ def main(args=None):
             transcript_attributes = f'transcript_id "{transcript_id}"; gene_id "{gene_id}"; transcript_type "{transcript_type_out}"; tag "NMDFinderB:{NMDFinderB_NoWhitespace}";'
 
             # Add extra calculated attributes
-            extra_calculated_transcript_attributes = get_tx_stats(transcript_out, fasta_obj)
             for k, v in extra_calculated_transcript_attributes.items():
                 transcript_attributes += f' tag "{k}":"{v}";'
 
@@ -1235,10 +1274,7 @@ def main(args=None):
 
             # Write to GTF only if GTF output is enabled
             if args.gtf_out:
-                _ = gtf_stringio.write(gtf_formatted_bedline_tx(transcript_out, source=source, attributes_str=transcript_attributes))
-                _ = gtf_stringio.write(gtf_formatted_bedline_exons(transcript_out, source=source, attributes_str=transcript_attributes))
-                _ = gtf_stringio.write(gtf_formatted_bedline_cds(transcript_out, source=source, attributes_str=transcript_attributes))
-                _ = gtf_stringio.write(gtf_formatted_bedline_utr_start_stop(transcript_out, source=source, attributes_str=transcript_attributes))
+                features.transcript(gene_id, transcript_id, transcript_out, source, transcript_attributes)
 
             # For BED output, create a clean list of values
             if args.bed12_out:
@@ -1273,7 +1309,8 @@ def main(args=None):
                 for StrandIteration, (strand, info_dict) in enumerate(strand_dict.items()):
                     min_start = min(info_dict['start'])
                     max_stop = max(info_dict['end'])
-                    _ = gtf_stringio.write(f'{chrom}\tinput_gtf\tgene\t{min_start+1}\t{max_stop}\t.\t{strand}\t.\tgene_id "{gene}";\n')
+                    row = f'{chrom}\tinput_gtf\tgene\t{min_start+1}\t{max_stop}\t.\t{strand}\t.\tgene_id "{gene}";'
+                    features.add((chrom, gene, strand, None), row, '')
                 if StrandIteration > 0:
                     logging.warning(f"Transcripts for gene {gene} on {chrom} are on different strands. Writing {gene} gene feature on {chrom} for more than one strand")
 
@@ -1286,8 +1323,6 @@ def main(args=None):
                 gene_types_dict_final[gene] = list(info_dict['gene_types_in_input'])[0]
             elif args.infer_gene_type_approach == "B":
                 gene_types_dict_final[gene] = "protein_coding" if "protein_coding" in info_dict['trancscript_types'] else "noncoding"
-        # Write out gene_type attributes
-        gtf_stringio_updated = add_gene_type_to_gtf(gtf_stringio, gene_types_dict_final)
 
         logging.info('writing out gtf')
         with _open_bgzip_aware(args.gtf_out, text_mode=True) as output_fh:
@@ -1301,20 +1336,7 @@ def main(args=None):
                         else:
                             break
             _ = output_fh.write(f"#! args: {args}\n")
-            # If not sorting by coordinates, reorder by gene→transcript→features
-            if not args.sort_output:
-                reorder_gtf(gtf_stringio_updated, output_fh, mode='a')
-            else:
-                # Coordinate sort by seqname, start, end
-                columns = ['seqname', 'source', 'feature', 'start', 'end', 'score', 'strand', 'frame', 'attribute']
-                dtype_map = {
-                    'seqname': 'string', 'source': 'string', 'feature': 'string',
-                    'start': 'int64', 'end': 'int64', 'score': 'string',
-                    'strand': 'string', 'frame': 'string', 'attribute': 'string'
-                }
-                df = pd.read_csv(gtf_stringio_updated, sep='\t', names=columns, comment='#', dtype=dtype_map)
-                df_sorted = df.sort_values(by=['seqname', 'start', 'end']).reset_index(drop=True)
-                df_sorted.to_csv(output_fh, sep='\t', header=False, index=False, mode='a', quoting=csv.QUOTE_NONE)
+            features.write(output_fh, gene_types_dict_final, args.sort_output)
     else:
         logging.info('GTF output disabled - skipping GTF processing and sorting')
 

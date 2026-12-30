@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "leafcutter2"
-version = "2.0.1"
+version = "2.0.1+mg.3"
 authors = [
   { name = "Yang Li" },
   { name = "Chao Dai" },
@@ -35,6 +35,9 @@ dependencies = [
   "bedparse",
   "argparse-dataclass",
 ]
+
+[project.optional-dependencies]
+gzip-input = ["zlib-ng==1.1.0"]
 
 [project.scripts]
 leafcutter2 = "leafcutter2.cli:leafcutter2_cli"
